@@ -1,12 +1,7 @@
-name: Scrape PH sources
+name: Crawl PH research sites
 
 on:
   workflow_dispatch:
-    inputs:
-      source:
-        description: "Source id to run (blank = all enabled)"
-        required: false
-        default: ""
   schedule:
     - cron: "0 4 15 * *"   # monthly, 15th at 04:00 UTC
 
@@ -18,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  scrape:
+  crawl:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
@@ -28,15 +23,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Scrape
-        env:
-          SOURCE: ${{ inputs.source }}
-        run: |
-          if [ -n "$SOURCE" ]; then
-            python3 scripts/scrape_ph_sources.py --source "$SOURCE"
-          else
-            python3 scripts/scrape_ph_sources.py
-          fi
+      - name: Crawl (stops itself after 300 minutes)
+        run: python3 scripts/scrape_ph_sources.py --minutes 300
 
       - name: Commit results
         run: |
@@ -47,5 +35,6 @@ jobs:
             echo "No changes to commit."
             exit 0
           fi
-          git commit -m "Update scraped PH sources ($(date -u +%F))"
+          git commit -m "Update scraped PH research sites ($(date -u +%F))"
+          git pull --rebase
           git push
