@@ -1,0 +1,119 @@
+name: Harvest PH works (OpenAlex snapshot)
+
+on:
+  workflow_dispatch:
+    inputs:
+      num_shards:
+        description: "Number of parallel shards to split the snapshot into"
+        required: false
+        default: "100"
+  schedule:
+    - cron: "0 3 1 */3 *"   # quarterly, 1st of the month, 03:00 UTC
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ph-works-snapshot
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - id: plan
+        env:
+          N: ${{ inputs.num_shards || '100' }}
+        run: |
+          python3 -c "import json,os; n=int(os.environ['N']); open(os.environ['GITHUB_OUTPUT'],'a').write('shards='+json.dumps(list(range(n)))+'\n')"
+
+  filter:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    env:
+      N: ${{ inputs.num_shards || '100' }}
+      S: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: List snapshot files and pick this shard's share
+        run: |
+          # Public bucket, no credentials needed. The AWS CLI is preinstalled on GitHub's Ubuntu runners.
+          aws s3api list-objects-v2 --bucket openalex --prefix data/works/ --no-sign-request \
+            --query 'Contents[].Key' --output text \
+            | tr '\t' '\n' | grep '\.gz$' | sort > all_keys.txt || true
+          awk -v n="$N" -v s="$S" '(NR-1) % n == s' all_keys.txt > my_keys.txt
+          echo "Shard $S: $(wc -l < my_keys.txt) of $(wc -l < all_keys.txt) files"
+
+      - name: Download, filter, delete (one file at a time)
+        run: |
+          mkdir -p tmp out
+          while read -r key; do
+            [ -z "$key" ] && continue
+            aws s3 cp "s3://openalex/$key" tmp/part.gz --no-sign-request --only-show-errors
+            python3 scripts/filter_snapshot_ph.py --out-dir out tmp/part.gz
+            rm -f tmp/part.gz
+          done < my_keys.txt
+          ls -la out || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    needs: filter
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: artifacts
+
+      - name: Merge shards by year
+        run: |
+          rm -rf data/raw/snapshot && mkdir -p data/raw/snapshot
+          for f in artifacts/*/ph_works_*.jsonl.gz; do
+            [ -e "$f" ] || continue
+            cat "$f" >> "data/raw/snapshot/$(basename "$f")"
+          done
+          ls -la data/raw/snapshot
+
+      - name: Check file sizes (GitHub blocks files over 100 MB)
+        run: |
+          for f in data/raw/snapshot/*.jsonl.gz; do
+            size=$(stat -c %s "$f")
+            if [ "$size" -gt 95000000 ]; then
+              echo "::error file=$f::Shard is ${size} bytes. Split it by month or use Releases."
+              exit 1
+            fi
+          done
+
+      - name: Commit dataset
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A data/raw/snapshot
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git commit -m "Update PH works dataset from OpenAlex snapshot ($(date -u +%F))"
+          git push
