@@ -1,0 +1,115 @@
+name: Harvest Philippine works (OpenAlex)
+
+on:
+  workflow_dispatch:
+    inputs:
+      year_from:
+        description: "First publication year (blank = last year only)"
+        required: false
+        default: ""
+      year_to:
+        description: "Last publication year (blank = current year)"
+        required: false
+        default: ""
+      force:
+        description: "Re-harvest years that already exist"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 2 1 * *"   # 1st of every month, 02:00 UTC; harvests last year + this year
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ph-works-harvest
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      years: ${{ steps.years.outputs.years }}
+    steps:
+      - id: years
+        env:
+          YEAR_FROM: ${{ inputs.year_from }}
+          YEAR_TO: ${{ inputs.year_to }}
+        run: |
+          python3 - <<'EOF'
+          import datetime, json, os
+          now = datetime.datetime.now(datetime.timezone.utc).year
+          start = os.environ.get("YEAR_FROM") or str(now - 1)
+          end = os.environ.get("YEAR_TO") or str(now)
+          years = list(range(int(start), int(end) + 1))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"years={json.dumps(years)}\n")
+          print("Harvesting years:", years)
+          EOF
+
+  harvest:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 4        # be gentle on the OpenAlex API
+      matrix:
+        year: ${{ fromJSON(needs.plan.outputs.years) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Harvest ${{ matrix.year }}
+        env:
+          OPENALEX_MAILTO: ${{ secrets.OPENALEX_MAILTO }}
+          OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
+        run: |
+          python3 scripts/harvest_openalex_ph.py \
+            --year ${{ matrix.year }} \
+            --out-dir data/raw \
+            ${{ inputs.force && '--force' || '' }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ph-works-${{ matrix.year }}
+          path: data/raw/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: harvest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ph-works-*
+          path: data/raw
+          merge-multiple: true
+
+      - name: Check shard sizes (GitHub blocks files over 100 MB)
+        run: |
+          for f in data/raw/*.jsonl.gz; do
+            size=$(stat -c %s "$f")
+            if [ "$size" -gt 95000000 ]; then
+              echo "::error file=$f::Shard is ${size} bytes. Split it by month."
+              exit 1
+            fi
+          done
+
+      - name: Commit dataset
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/raw
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git commit -m "Update PH works dataset ($(date -u +%F))"
+          git push
