@@ -30,11 +30,13 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       years: ${{ steps.years.outputs.years }}
+      api_key_configured: ${{ steps.years.outputs.api_key_configured }}
     steps:
       - id: years
         env:
           YEAR_FROM: ${{ inputs.year_from }}
           YEAR_TO: ${{ inputs.year_to }}
+          OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
         run: |
           python3 - <<'EOF'
           import datetime, json, os
@@ -44,11 +46,16 @@ jobs:
           years = list(range(int(start), int(end) + 1))
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"years={json.dumps(years)}\n")
+              f.write(f"api_key_configured={'true' if os.environ.get('OPENALEX_API_KEY') else 'false'}\n")
+          if not os.environ.get("OPENALEX_API_KEY"):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                  f.write("OpenAlex harvest skipped: configure the `OPENALEX_API_KEY` repository Actions secret to enable it.\n")
           print("Harvesting years:", years)
           EOF
 
   harvest:
     needs: plan
+    if: needs.plan.outputs.api_key_configured == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
@@ -81,7 +88,8 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: harvest
+    needs: [plan, harvest]
+    if: needs.plan.outputs.api_key_configured == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
