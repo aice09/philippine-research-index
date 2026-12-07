@@ -1,0 +1,9 @@
+# Starting points only. The crawler discovers other *.ph hosts automatically.
+# Seeds are crawled even if they are not .ph, because you chose them.
+# If a seed is wrong or unreachable, the log shows it and the run continues.
+https://www.up.edu.ph
+https://www.dlsu.edu.ph
+https://www.ust.edu.ph
+https://www.ateneo.edu
+https://www.dost.gov.ph
+https://www.psa.gov.ph
